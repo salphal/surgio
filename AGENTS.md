@@ -10,13 +10,16 @@ Surgio 是一个用于生成代理工具配置文件的 Node.js 命令行工具�
 
 | 目录 | npm 包 | 说明 |
 | --- | --- | --- |
-| `packages/surgio` | `surgio` | CLI 与核心库 |
-| `packages/gateway` | `@surgio/gateway` | 基于 Hono 的 API Gateway，见该目录的 AGENTS.md |
-| `packages/gateway-frontend` | `@surgio/gateway-frontend` | Gateway 前端，见该目录的 AGENTS.md |
-| `packages/logger` | `@surgio/logger` | 跨运行时 logger，见该目录的 AGENTS.md |
+| `packages/surgio` | `surgio` | CLI 与核心库，构建到 `build/` |
+| `packages/gateway` | `@surgio/gateway` | 基于 Hono 的 API Gateway，构建到 `dist/`，见该目录的 AGENTS.md |
+| `packages/gateway-frontend` | `@surgio/gateway-frontend` | Gateway 前端，构建到 `build/`，见该目录的 AGENTS.md |
+| `packages/logger` | `@surgio/logger` | 跨运行时 logger，构建到 `dist/`，见该目录的 AGENTS.md |
 | `packages/eslint-config-surgio` | `@surgio/eslint-config-surgio` | 配置仓库使用的 ESLint 配置 |
 
-包之间使用 `workspace:*` 互相依赖，发布时替换为实际版本号。`website` 也是 workspace 成员，但它是私有包，不参与发布。
+- 包之间使用 `workspace:*` 互相依赖，发布时替换为实际版本号。`website` 也是 workspace 成员，但它是私有包，不参与发布
+- 默认分支和 CI 触发分支是 `master` (不是 `main`)
+- 需要 Node >=22.22.2 和 pnpm 11 (`packageManager` 锁定版本)。新增带 install script 的依赖时，要在 `pnpm-workspace.yaml` 的 `allowBuilds` 显式放行
+- commit message 受 commitlint 约束 (Angular 格式，type 见 `.commitlintrc.json`)；pre-commit 会对暂存的 JS/TS 执行 `eslint --fix --max-warnings=0`
 
 ### 文档目录
 
@@ -57,10 +60,15 @@ pnpm test:package-output
 # 文档站点
 pnpm docs:dev
 pnpm docs:build
+pnpm docs:typecheck
 
 # 运行示例
 pnpm run-example <name>
 ```
+
+- CI 在 Node 22/26、Ubuntu/macOS 上按顺序跑: `pnpm build` → `pnpm test:types` → `pnpm lint` → `pnpm test:examples` → `pnpm test:cli` → `pnpm test:package-output` → `pnpm coverage` → `pnpm test:e2e` → `pnpm docs:typecheck` → `pnpm docs:build`
+- `pnpm test:cli`、`pnpm test:examples`、`pnpm test:package-output` 依赖已构建的 `packages/surgio` (CLI 走 `bin/run`)，直接运行前先 `pnpm build`
+- `pnpm test:worker` 不在 `pnpm test` 和 CI 中；它使用 `@cloudflare/vitest-pool-workers` 在 workerd 中跑 `test/fixture/worker`，脚本会先自行 build 并生成 manifest
 
 ### surgio 包 (在 `packages/surgio` 目录执行)
 
@@ -102,7 +110,7 @@ pnpm release:beta
 - `lerna.json` 的 `command.version.private: false` 让 `lerna version` 跳过 `website` 等 private 包，不为它们升级版本、生成 CHANGELOG 或打 tag
 - release 脚本在 `lerna version` 之后执行 `pnpm build`，`lerna publish` 配置了 `ignoreScripts`。lerna 发布时会把 `workspace:*` 改写为尚未发布的精确版本，此时运行 pnpm 脚本会触发依赖安装并失败，因此不要重新加入 root 的 `prepublishOnly`
 - `pnpm-lock.yaml` 和 `CHANGELOG.md` 列在 `.prettierignore` 中，防止 `lerna version` 用 prettier 重排这两类文件
-- surgio 的 README 和 LICENSE 在 `packages/surgio` 中各有一份副本，修改根目录版本时需要同步
+- surgio 的 README 和 LICENSE 在 `packages/surgio` 中各有一份副本，修改根目录对应文件时需要同步
 
 ## 高层架构
 
@@ -143,16 +151,6 @@ packages/surgio/
 - 两个入口共用 `src/runtime/core.ts` 的 `createRuntimeCore`，只通过 `RuntimePlatform` 提供配置、版本、Renderer、Provider 查找和本地片段；渲染流程与缓存逻辑只改 core，core 不得导入 Node-only 模块
 - Gateway 只消费 `SurgioRuntime`。HTTP 路由位于独立的 `@surgio/gateway` Hono 模块，Node、Worker 和 Lambda 只负责平台 adapter
 
-#### Provider 系统
-
-- Provider 是数据来源的抽象，负责从各种格式的订阅源获取节点数据
-- 支持多种协议：Shadowsocks、ShadowsocksR、V2Ray、Trojan、Clash 等
-- 主要 Provider 类型：
-  - `ClashProvider`: 解析 Clash 格式订阅
-  - `ShadowsocksSubscribeProvider`: 解析标准 SS 订阅
-  - `V2rayNSubscribeProvider`: 解析 V2rayN 格式订阅
-  - `CustomProvider`: 自定义节点定义
-
 #### Generator/Artifact 与统一渲染层
 
 - `Artifact` 负责组合 Provider 数据和模板，但不直接持有或操作 Nunjucks engine
@@ -177,25 +175,7 @@ packages/surgio/
 #### 缓存系统
 
 - 缓存抽象位于 `src/cache/`：`TtlCache` 负责序列化和逻辑 TTL，`KvStore` 只负责字符串 KV 的 `get`、`put`、`delete`、`list` 和 `close`
-- 支持 filesystem、Redis TCP（ioredis，仅 Node）、Upstash REST 和 Cloudflare KV；Redis 读取 `redisUrl` 或 `REDIS_URL`，客户端在首次访问时通过动态 `import()` 加载
+- 支持 filesystem、Redis TCP (ioredis，仅 Node)、Upstash REST 和 Cloudflare KV；Redis 读取 `redisUrl` 或 `REDIS_URL`，客户端在首次访问时通过动态 `import()` 加载
 - Node 默认缓存可以使用 filesystem；Worker 必须显式注入 `TtlCache` 和 `createCloudflareKvStore(env.SURGIO_CACHE)`
 - Worker Provider、remote snippet 和 artifact 缓存必须共用 runtime 注入的缓存实例，不能访问 Node 的全局缓存对象
 - Worker 代码只应导入 `surgio/cache/core` 和 `surgio/cache/cloudflare` 等明确子路径，避免把 filesystem、ioredis 或 Upstash 客户端带入 Worker bundle
-
-#### 过滤器系统
-
-- 位于 `src/filters/` 目录，提供丰富的节点过滤功能
-- 支持按国家、协议类型、关键词等条件过滤节点
-- 可组合和链式调用多个过滤器
-
-#### 验证器系统
-
-- 基于 zod 实现的类型安全验证
-- 覆盖配置文件、Provider 配置、节点数据等各个层面
-- 提供详细的错误信息和类型提示
-
-### CLI 架构
-
-- 基于 oclif 框架构建
-- 主命令包括：generate、doctor、lint、check 等
-- 支持插件系统和自定义钩子
